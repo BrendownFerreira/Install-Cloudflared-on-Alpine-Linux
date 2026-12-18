@@ -21,9 +21,9 @@ dir=/etc/cloudflared
 svc=/etc/init.d/cloudflared
 marker='# Gerenciado por cloudflared-manager'
 case $mode in
-    install) apk add --no-cache bash curl ca-certificates jq flock ;;
-    update|restart) ;;
-    *) die "Uso: $0 [install|update|restart]" ;;
+    install) apk add --no-cache bash curl ca-certificates jq flock logrotate ;;
+    update|restart|check|uninstall) ;;
+    *) die "Uso: $0 [install|update|restart|check|uninstall]" ;;
 esac
 # Não transmitir o descritor da trava ao daemon.
 exec 9>/run/cloudflared-manager.lock
@@ -48,6 +48,28 @@ if [[ $mode == restart ]]; then
     restart_cf || die "Sem conexão após reiniciar. Confira o serviço e o painel Cloudflare."
     exit 0
 fi
+if [[ $mode == check ]]; then
+    # Serviço parado de propósito não é religado.
+    service_cf status >/dev/null 2>&1 || exit 0
+    for ((i=0;i<6;i++)); do ready && exit 0; sleep 10; done
+    echo "Túnel sem conexão há 1 minuto. Reiniciando." >&2
+    restart_cf || die "Sem conexão após reiniciar. Confira o serviço e o painel Cloudflare."
+    exit 0
+fi
+if [[ $mode == uninstall ]]; then
+    service_cf stop || true
+    rc-update del cloudflared default 2>/dev/null || true
+    if crontab -l > /run/cf-cron.old 2>/dev/null; then
+        awk '!/ # cf-manager-[a-z]+$/' /run/cf-cron.old | crontab -
+    fi
+    rm -f /run/cf-cron.old
+    rm -rf "$svc" "$bin" "$dir" /etc/logrotate.d/cloudflared /var/log/cloudflared
+    deluser cfconnector 2>/dev/null || true
+    delgroup cfconnector 2>/dev/null || true
+    rm -f "$manager"
+    echo "cloudflared removido."
+    exit 0
+fi
 mkdir -p /usr/local/bin /usr/local/sbin
 tmp=$(mktemp -d /usr/local/bin/.cf.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
@@ -63,9 +85,14 @@ if [[ $mode == install ]]; then
         cron=cronie
     fi
     [[ -x /etc/init.d/$cron ]] || die "Serviço do cron não encontrado."
-    printf 'Cole o token completo do túnel (Enter mantém o existente): ' >&2
-    IFS= read -rs secret || die "Falha ao ler token."
-    echo >&2
+    if [[ -t 0 ]]; then
+        printf 'Cole o token completo do túnel (Enter mantém o existente): ' >&2
+        IFS= read -rs secret || die "Falha ao ler token."
+        echo >&2
+    else
+        # Token também pode vir pela entrada padrão, sem aparecer no histórico.
+        IFS= read -r secret || true
+    fi
     if [[ -n $secret ]]; then
         [[ $secret =~ ^[A-Za-z0-9_+/=-]{60,}$ ]] || die "Cole apenas o token, sem o comando ou UUID."
         printf '%s' "$secret" > "$tmp/token"
@@ -126,12 +153,29 @@ command_args="tunnel --config /etc/cloudflared/config.yml --no-autoupdate --metr
 respawn_delay=5
 respawn_max=0
 retry="TERM/35/KILL/5"
+output_log="/var/log/cloudflared/cloudflared.log"
+error_log="/var/log/cloudflared/cloudflared.log"
 depend() {
     need net
     after firewall
 }
+start_pre() {
+    checkpath -d -o cfconnector:cfconnector -m 750 /var/log/cloudflared
+}
 OPENRC
     chmod 755 "$svc"
+    cat > /etc/logrotate.d/cloudflared <<'ROTATE'
+/var/log/cloudflared/cloudflared.log {
+    su cfconnector cfconnector
+    weekly
+    rotate 4
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+ROTATE
+    chmod 644 /etc/logrotate.d/cloudflared
     cp "$0" "$tmp/manager"
     chmod 755 "$tmp/manager"
     mv -f "$tmp/manager" "$manager"
@@ -148,10 +192,11 @@ if [[ $mode == install ]]; then
         grep -Eqi 'no crontab|no such file' "$tmp/err" || { cat "$tmp/err" >&2; die "Erro ao ler crontab."; }
         : > "$tmp/old"
     fi
-    awk '!/ # cf-manager-(update|restart)$/' "$tmp/old" > "$tmp/cron"
+    awk '!/ # cf-manager-[a-z]+$/' "$tmp/old" > "$tmp/cron"
+    # Sem restart agendado: cada restart derruba o túnel por até 35s. O check só reinicia se cair.
     cat >> "$tmp/cron" <<'CRON'
 17 3 * * * /usr/local/sbin/cloudflared-manager update 2>&1 | PATH=/usr/bin:/bin:/usr/sbin:/sbin logger -t cf-update # cf-manager-update
-0 * * * * /usr/local/sbin/cloudflared-manager restart 2>&1 | PATH=/usr/bin:/bin:/usr/sbin:/sbin logger -t cf-restart # cf-manager-restart
+*/5 * * * * /usr/local/sbin/cloudflared-manager check 2>&1 | PATH=/usr/bin:/bin:/usr/sbin:/sbin logger -t cf-check # cf-manager-check
 CRON
     crontab "$tmp/cron"
 fi

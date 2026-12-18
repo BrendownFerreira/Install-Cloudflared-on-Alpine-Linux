@@ -166,6 +166,7 @@ OPENRC
     chmod 755 "$svc"
     cat > /etc/logrotate.d/cloudflared <<'ROTATE'
 /var/log/cloudflared/cloudflared.log {
+    su cfconnector cfconnector
     weekly
     rotate 4
     compress
